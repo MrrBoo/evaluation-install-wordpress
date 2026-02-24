@@ -1,0 +1,177 @@
+---
+- name: Detect OS family helpers
+  ansible.builtin.set_fact:
+    is_debian: "{{ ansible_facts.os_family == 'Debian' }}"
+    is_redhat: "{{ ansible_facts.os_family == 'RedHat' }}"
+
+# ==========================================================
+# UBUNTU: on utilise TON script (sans modifier le fichier files/)
+# ==========================================================
+- name: Ubuntu - copy install_wordpress.sh to target
+  ansible.builtin.copy:
+    src: "install_wordpress.sh"
+    dest: "{{ wp_script_dest }}"
+    mode: "0755"
+  when: is_debian
+
+# Patch TEMPORAIRE sur la copie /tmp uniquement (ton fichier files/ reste intact)
+# Fix: la ligne "apt install ..." est cassée par un retour à la ligne => libapache2-mod-php devient une "commande".
+- name: Ubuntu - patch script copy to fix broken apt install line (no change to files/)
+  ansible.builtin.replace:
+    path: "{{ wp_script_dest }}"
+    regexp: "apt install -y apache2 php\\s*\\n\\s*libapache2-mod-php"
+    replace: "apt install -y apache2 php libapache2-mod-php"
+  when: is_debian
+
+- name: Ubuntu - execute installer script (only once)
+  ansible.builtin.command: "{{ wp_script_dest }}"
+  args:
+    creates: "{{ wp_config_path }}"
+  when: is_debian
+
+# ==========================================================
+# ROCKY: on N'EXÉCUTE PAS le script (apt absent) => tâches Ansible
+# ==========================================================
+- name: Rocky - install required packages
+  ansible.builtin.dnf:
+    name:
+      - httpd
+      - php
+      - php-mysqlnd
+      - mariadb-server
+      - wget
+      - unzip
+      - ca-certificates
+    state: present
+  when: is_redhat
+
+- name: Rocky - remove default Apache page
+  ansible.builtin.file:
+    path: "/var/www/html/index.html"
+    state: absent
+  when: is_redhat
+
+- name: Rocky - start httpd (no systemd)
+  ansible.builtin.shell: |
+    pgrep -x httpd >/dev/null 2>&1 || (/usr/sbin/httpd)
+  args:
+    executable: /bin/bash
+  changed_when: false
+  when: is_redhat
+
+- name: Rocky - start MariaDB in background (no systemd)
+  ansible.builtin.shell: |
+    pgrep -x mysqld >/dev/null 2>&1 || (mysqld_safe --datadir={{ mariadb_datadir }} >/dev/null 2>&1 &)
+  args:
+    executable: /bin/bash
+  changed_when: false
+  when: is_redhat
+
+- name: Rocky - wait for MariaDB
+  ansible.builtin.wait_for:
+    host: 127.0.0.1
+    port: 3306
+    delay: 2
+    timeout: 60
+  when: is_redhat
+
+- name: Rocky - set MariaDB root password (best effort)
+  ansible.builtin.shell: |
+    mysql -NBe "SELECT 1" >/dev/null 2>&1 && \
+    mysql -NBe "ALTER USER 'root'@'localhost' IDENTIFIED BY '{{ mariadb_root_password }}';" || true
+  args:
+    executable: /bin/bash
+  changed_when: false
+  when: is_redhat
+
+- name: Rocky - secure MariaDB basic + create wp db/user
+  ansible.builtin.command: >
+    mysql -uroot -p{{ mariadb_root_password }}
+    -e "DELETE FROM mysql.user WHERE User='';
+        DROP DATABASE IF EXISTS test;
+        DELETE FROM mysql.db WHERE Db='test' OR Db='test\_%';
+        CREATE DATABASE IF NOT EXISTS {{ wp_db_name }};
+        CREATE USER IF NOT EXISTS '{{ wp_db_user }}'@'localhost' IDENTIFIED BY '{{ wp_db_password }}';
+        GRANT ALL PRIVILEGES ON {{ wp_db_name }}.* TO '{{ wp_db_user }}'@'localhost';
+        FLUSH PRIVILEGES;"
+  changed_when: false
+  when: is_redhat
+
+- name: Rocky - ensure WordPress install dir exists
+  ansible.builtin.file:
+    path: "{{ wp_install_dir }}"
+    state: directory
+    owner: apache
+    group: apache
+    mode: "0755"
+  when: is_redhat
+
+- name: Rocky - download WordPress zip
+  ansible.builtin.get_url:
+    url: "{{ wp_download_url }}"
+    dest: "/tmp/latest.zip"
+    mode: "0644"
+  when: is_redhat
+
+- name: Rocky - unarchive WordPress
+  ansible.builtin.unarchive:
+    src: "/tmp/latest.zip"
+    dest: "/tmp"
+    remote_src: true
+    creates: "/tmp/wordpress/wp-settings.php"
+  when: is_redhat
+
+- name: Rocky - copy WordPress files
+  ansible.builtin.copy:
+    src: "/tmp/wordpress/"
+    dest: "{{ wp_install_dir }}/"
+    remote_src: true
+    owner: apache
+    group: apache
+    mode: preserve
+  when: is_redhat
+
+- name: Rocky - create wp-config.php if missing
+  ansible.builtin.copy:
+    src: "{{ wp_install_dir }}/wp-config-sample.php"
+    dest: "{{ wp_install_dir }}/wp-config.php"
+    remote_src: true
+    owner: apache
+    group: apache
+    mode: "0640"
+    force: false
+  when: is_redhat
+
+- name: Rocky - set wp-config.php DB settings
+  ansible.builtin.lineinfile:
+    path: "{{ wp_install_dir }}/wp-config.php"
+    regexp: "{{ item.regexp }}"
+    line: "{{ item.line }}"
+  loop:
+    - { regexp: "define\\(\\s*'DB_NAME'.*\\);",     line: "define('DB_NAME', '{{ wp_db_name }}');" }
+    - { regexp: "define\\(\\s*'DB_USER'.*\\);",     line: "define('DB_USER', '{{ wp_db_user }}');" }
+    - { regexp: "define\\(\\s*'DB_PASSWORD'.*\\);", line: "define('DB_PASSWORD', '{{ wp_db_password }}');" }
+    - { regexp: "define\\(\\s*'DB_HOST'.*\\);",     line: "define('DB_HOST', 'localhost');" }
+  when: is_redhat
+
+- name: Rocky - deploy simple httpd vhost for WordPress
+  ansible.builtin.copy:
+    dest: "/etc/httpd/conf.d/wordpress.conf"
+    mode: "0644"
+    content: |
+      <VirtualHost *:80>
+          ServerName localhost
+          DocumentRoot {{ wp_install_dir }}
+          <Directory "{{ wp_install_dir }}">
+              AllowOverride All
+              Require all granted
+          </Directory>
+          ErrorLog logs/error_log
+          CustomLog logs/access_log combined
+      </VirtualHost>
+  when: is_redhat
+
+- name: Rocky - graceful reload httpd
+  ansible.builtin.command: "/usr/sbin/httpd -k graceful"
+  changed_when: false
+  when: is_redhat

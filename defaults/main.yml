@@ -1,0 +1,17 @@
+---
+# Où copier le script sur la cible
+wp_script_dest: "/tmp/install_wordpress.sh"
+
+# Idempotence
+wp_install_dir: "/var/www/html/wordpress"
+wp_config_path: "/var/www/html/wordpress/wp-config.php"
+
+# WordPress
+wp_download_url: "https://wordpress.org/latest.zip"
+
+# MariaDB
+mariadb_datadir: "/var/lib/mysql"
+mariadb_root_password: "examplerootPW"
+wp_db_name: "wordpress"
+wp_db_user: "example"
+wp_db_password: "examplePW"
