@@ -1,0 +1,25 @@
+---
+galaxy_info:
+  role_name: evaluation_install_wordpress
+  namespace: mrrboo
+  author: MrrBoo
+  description: "Deploy WordPress + MariaDB on Ubuntu and Rocky Linux containers (no systemd)."
+  license: MIT
+  min_ansible_version: "2.14"
+  platforms:
+    - name: Ubuntu
+      versions:
+        - noble
+        - jammy
+        - focal
+    - name: EL
+      versions:
+        - "9"
+        - "8"
+  galaxy_tags:
+    - wordpress
+    - mariadb
+    - apache
+    - httpd
+    - devops
+dependencies: []
